@@ -11,4 +11,5 @@ idf_component_register(
     REQUIRES
         "my-linklist"
     PRIV_REQUIRES
+        "esp_timer"
 )
