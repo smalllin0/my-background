@@ -1,6 +1,8 @@
 #include "my_background.h"
 #include "sdkconfig.h"
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <cstdio>
 
 #define TAG "MyBackground"
 
@@ -25,37 +27,6 @@ MyBackground::MyBackground()
     if (result != pdPASS) {
         ESP_LOGE(TAG, "Failed to create background manager task.");
         background_ = nullptr;
-        return;   // 后台没起来，不创建定时器
-    }
-
-    // 单次定时器：仅当有任务等待且未凑够一批时启动
-    timer_ = xTimerCreate(
-        "Bg_Batch",
-        pdMS_TO_TICKS(CONFIG_BG_WAIT_MS),
-        pdFALSE,                                // 单次
-        this,
-        &MyBackground::TimerCallback
-    );
-    if (!timer_) {
-        ESP_LOGW(TAG, "Failed to create batch timer, "
-                      "fall back to per-item notify.");
-    }
-}
-
-// ============================================================
-// 定时器回调
-// ============================================================
-
-void MyBackground::TimerCallback(TimerHandle_t timer)
-{
-    auto* self = static_cast<MyBackground*>(pvTimerGetTimerID(timer));
-
-    // 定时器已到期，清零状态；下一次入队会重新启动它
-    self->timer_active_.store(false, std::memory_order_relaxed);
-
-    // 有任务才唤醒后台，避免空转
-    if (self->background_ && self->task_list_.used_size() > 0) {
-        xTaskNotifyGive(self->background_);
     }
 }
 
@@ -73,7 +44,7 @@ size_t MyBackground::Clear(const std::string& name)
     }
 
     // 按名字清空指定任务
-    return static_cast<size_t>(task_list_.erase_if([&](BgTask& task) noexcept {
+    return static_cast<size_t>(task_list_.erase_if([&](const BgTask& task) noexcept {
         return name == task.name;
     }));
 }
@@ -156,29 +127,80 @@ void MyBackground::NotifyTaskAdded()
                                                    std::memory_order_relaxed)) {
     }
 
-    // 定时器创建失败：退化为每次入队立即通知
-    if (!timer_) {
-        if (background_) xTaskNotifyGive(background_);
-        return;
-    }
+    // 立即唤醒，不再"攒批"。
+    if (background_ && !processing_.load(std::memory_order_relaxed)) xTaskNotifyGive(background_);
+}
 
-    // 攒够一批：立即通知 + 停掉定时器
-    if (cur >= CONFIG_BG_BATCH_SIZE) {
-        if (timer_active_.exchange(false, std::memory_order_relaxed)) {
-            xTimerStop(timer_, 0);
+// ============================================================
+// 运行统计（仅后台线程访问，单消费者，无需加锁）
+// ============================================================
+
+#if CONFIG_BG_DEBUG
+
+/// @brief 记录任务运行时间（us)
+void MyBackground::StatRecord(const char* name, uint32_t cost_us)
+{
+    ++stats_win_tasks_;
+    stats_win_cpu_us_ += cost_us;
+
+    for (uint8_t i = 0; i < stats_used_; ++i) {
+        if (strncmp(stats_[i].name, name, CONFIG_BG_NAME_LEN) == 0) {
+            ++stats_[i].count;
+            stats_[i].total_us += cost_us;
+            return;
         }
-        if (background_) xTaskNotifyGive(background_);
-        return;
     }
 
-    // 不足一批：只在"第一个任务到达"时启动定时器
-    // 后续任务到达时 CAS 会失败，不会重置计时
-    bool expected = false;
-    if (timer_active_.compare_exchange_strong(expected, true,
-                                              std::memory_order_relaxed)) {
-        xTimerStart(timer_, 0);
+    // 表满则忽略新名字：只影响统计显示，不影响任务执行
+    if (stats_used_ < kMaxStatNames) {
+        NameStat& s = stats_[stats_used_++];
+        strncpy(s.name, name, CONFIG_BG_NAME_LEN - 1);
+        s.name[CONFIG_BG_NAME_LEN - 1] = '\0';
+        s.count    = 1;
+        s.total_us = cost_us;
     }
 }
+
+/// @brief 统计显示
+void MyBackground::StatDumpIfDue()
+{
+    constexpr uint64_t kWindowUs = 1000000;      // 统计窗口：1 秒
+
+    const uint64_t now     = static_cast<uint64_t>(esp_timer_get_time());
+    const uint64_t elapsed = now - stats_win_start_us_;
+    if (elapsed < kWindowUs) return;
+
+    char buf[192];
+    // cpu 用一位小数：0.4% 这种量级用整数百分比会被截成 0%
+    unsigned busy_pm = static_cast<unsigned>(stats_win_busy_us_ * 1000 / elapsed);
+    unsigned cpu_pm  = static_cast<unsigned>(stats_win_cpu_us_ * 1000 / elapsed);
+    int n = snprintf(buf, sizeof(buf), "1s: tasks=%03u busy=%02u.%u%% cpu=%02u.%u%% peak=%03u |",
+                     static_cast<unsigned>(stats_win_tasks_),
+                     busy_pm / 10, busy_pm % 10,
+                     cpu_pm / 10,  cpu_pm % 10,
+                     static_cast<unsigned>(max_tasks_count_.load(std::memory_order_relaxed)));
+
+    for (uint8_t i = 0; i < stats_used_ && n > 0 && n < static_cast<int>(sizeof(buf)); ++i) {
+        const NameStat& s = stats_[i];
+        int w = snprintf(buf + n, sizeof(buf) - n, " %s x%03u/%04uus",
+                         s.name,
+                         static_cast<unsigned>(s.count),
+                         static_cast<unsigned>(s.count ? s.total_us / s.count : 0));
+        if (w <= 0) break;
+        n += w;
+    }
+    ESP_LOGI(TAG, "%s", buf);
+
+    for (uint8_t i = 0; i < stats_used_; ++i) {
+        stats_[i].count    = 0;
+        stats_[i].total_us = 0;
+    }
+    stats_win_tasks_    = 0;
+    stats_win_busy_us_  = 0;
+    stats_win_cpu_us_   = 0;
+    stats_win_start_us_ = now;
+}
+#endif  // CONFIG_BG_DEBUG
 
 // ============================================================
 // 后台管理任务
@@ -186,23 +208,45 @@ void MyBackground::NotifyTaskAdded()
 
 void MyBackground::BackgroundHandler()
 {
+    #if CONFIG_BG_DEBUG
+        stats_win_start_us_ = esp_timer_get_time();
+    #endif
+
     for (;;) {
         // 等待通知
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        processing_.store(true, std::memory_order_relaxed);
+
+        #if CONFIG_BG_DEBUG
+            uint64_t busy_start = esp_timer_get_time();
+            std::string name;
+        #endif
 
         // 逐节点消费：
         //   - 每个节点从 used 链弹出、执行、放回 free 链
         //   - used 链在消费期间始终可见，Clear 的 erase_if 能看到剩余任务
         //   - 只有"正在执行的那一个"在窗口期对 Clear 不可见，
         //     但它 executed 已为 true，不属于漏删
-        while (task_list_.consume_front([](BgTask* task) noexcept {
-            task->Invoke();
-#if CONFIG_DISPLAY_TASK_HANDLE_COMPLETE
-            ESP_LOGI(TAG, "%s: 处理完成", task->name);
-#endif
-        })) {
-            // 空循环体
+        for(;task_list_.used_size();) {
+            #if CONFIG_BG_DEBUG
+                uint64_t start_us = esp_timer_get_time();
+            #endif
+            task_list_.consume_front([&](BgTask& task) noexcept {
+                name = task.name;
+                task.Invoke();
+            });
+            #if CONFIG_BG_DEBUG
+                StatRecord(name.c_str(), static_cast<uint32_t>(esp_timer_get_time() - start_us));
+            #endif
         }
+        processing_.store(false, std::memory_order_relaxed);
+        if (task_list_.used_size()) {
+            xTaskNotifyGive(background_);
+        }
+        #if CONFIG_BG_DEBUG
+            stats_win_busy_us_ += static_cast<uint64_t>(esp_timer_get_time() - busy_start);
+            StatDumpIfDue();
+        #endif
     }
 
     // 正常流程永远不会到这里
