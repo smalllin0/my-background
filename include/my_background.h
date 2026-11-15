@@ -11,17 +11,23 @@
 #include "my_task.h"
 #include "sdkconfig.h"
 
+struct BgLock {
+    static portMUX_TYPE mux;
+    void lock() noexcept { portENTER_CRITICAL(&mux); }
+    void unlock() noexcept { portEXIT_CRITICAL(&mux); }
+};
+
+
 /// @brief 后台任务管理类
 ///
 /// 【调度策略】
-///   - 每来一个任务：若队列从空变非空（即第一个任务），启动单次定时器
-///   - 队列达到 CONFIG_BATCH_SIZE：立即通知后台，停掉定时器
-///   - 定时器到期（自第一个任务起 CONFIG_WAIT_MS）：通知后台
-///   - 后台消费完队列后回睡；下个任务到达时重新开始计时
+///   - 入队即唤醒：每个任务入队后立刻 xTaskNotifyGive，后台线程空闲就马上跑
+///   - bg 正忙时 notify 计数累积，消费完当前批回到等待点会立即再醒，任务不丢
+///   - BG_WAIT_MS 定时器仅作兜底（防止通知丢失导致任务滞留），不影响响应延迟
 ///
 /// 【线程安全】
 ///   - task_list_ 内部自带锁
-///   - max_tasks_count_ / timer_active_ 为 std::atomic
+///   - max_tasks_count_ 为 std::atomic
 ///   - Schedule 可从任意线程调用
 class MyBackground {
 public:
@@ -78,17 +84,38 @@ private:
     MyBackground(const MyBackground&) = delete;
     MyBackground& operator=(const MyBackground&) = delete;
 
-    static void TimerCallback(TimerHandle_t timer);
-
     void SetTaskName(BgTask* slot, const char* name);
     void NotifyTaskAdded();
     void BackgroundHandler();
 
-    std::atomic<bool>                           timer_active_{false};   // 定时器是否在计时
+#if CONFIG_BG_DEBUG
+    // ------------------------------------------------------------
+    // 运行统计（仅后台线程写，单消费者，无需加锁）
+    //
+    // 为什么不用"每个任务打一行日志"：日志打印属于慢速操作
+    static constexpr uint8_t kMaxStatNames = 8;
+
+    struct NameStat {
+        char     name[CONFIG_BG_NAME_LEN];
+        uint32_t count;
+        uint32_t total_us;
+    };
+
+    NameStat stats_[kMaxStatNames] = {};
+    uint8_t  stats_used_{0};
+    uint32_t stats_win_tasks_{0};      // 本统计窗口内执行的任务数
+    uint64_t stats_win_start_us_{0};   // 本统计窗口起点
+    uint64_t stats_win_busy_us_{0};     // BG后台运行总时间（含被抢占、等锁、后台管理开销）
+    uint64_t stats_win_cpu_us_{0};      // BG后台运行时任务占用时间（具体任务执行时间总和）
+
+    void StatRecord(const char* name, uint32_t cost_us);
+    void StatDumpIfDue();
+#endif
+
+    std::atomic<bool>                           processing_{false};
     std::atomic<size_t>                         max_tasks_count_{0};    // 历史最大任务数
     TaskHandle_t                                background_{nullptr};   // 后台任务句柄
-    TimerHandle_t                               timer_{nullptr};        // 单次定时器句柄
-    MyList<BgTask, CONFIG_MAX_BACKGROUND_TASKS> task_list_;             // 后台任务列表
+    MyList<BgTask, CONFIG_MAX_BACKGROUND_TASKS, BgLock> task_list_;             // 后台任务列表
 };
 
 #endif
