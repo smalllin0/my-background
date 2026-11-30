@@ -182,7 +182,7 @@ void MyBackground::StatDumpIfDue()
 
     for (uint8_t i = 0; i < stats_used_ && n > 0 && n < static_cast<int>(sizeof(buf)); ++i) {
         const NameStat& s = stats_[i];
-        int w = snprintf(buf + n, sizeof(buf) - n, " %s x%03u/%04uus",
+        int w = snprintf(buf + n, sizeof(buf) - n, " %s*%03u/%04uus",
                          s.name,
                          static_cast<unsigned>(s.count),
                          static_cast<unsigned>(s.count ? s.total_us / s.count : 0));
@@ -203,6 +203,32 @@ void MyBackground::StatDumpIfDue()
 #endif  // CONFIG_BG_DEBUG
 
 // ============================================================
+// 单任务执行
+// ============================================================
+
+/// @brief 执行单个任务；debug 时顺带记录耗时与名字
+/// @note 把 #if CONFIG_BG_DEBUG 收进函数内部：变量的声明与使用始终落在同一分支，
+///       调用点无条件。关闭调试时不存在"变量未声明"这类只在另一配置下才暴露的错误。
+void MyBackground::RunOneTask(BgTask& task)
+{
+    #if CONFIG_BG_DEBUG
+        const uint64_t t0 = static_cast<uint64_t>(esp_timer_get_time());
+
+        // 槽位在本函数返回后即被析构，名字必须先拷到栈缓冲
+        char name[CONFIG_BG_NAME_LEN];
+        strncpy(name, task.name, CONFIG_BG_NAME_LEN - 1);
+        name[CONFIG_BG_NAME_LEN - 1] = '\0';
+
+        task.Invoke();
+
+        StatRecord(name, static_cast<uint32_t>(
+                             static_cast<uint64_t>(esp_timer_get_time()) - t0));
+    #else
+        task.Invoke();
+    #endif
+}
+
+// ============================================================
 // 后台管理任务
 // ============================================================
 
@@ -219,7 +245,6 @@ void MyBackground::BackgroundHandler()
 
         #if CONFIG_BG_DEBUG
             uint64_t busy_start = esp_timer_get_time();
-            std::string name;
         #endif
 
         // 逐节点消费：
@@ -227,17 +252,9 @@ void MyBackground::BackgroundHandler()
         //   - used 链在消费期间始终可见，Clear 的 erase_if 能看到剩余任务
         //   - 只有"正在执行的那一个"在窗口期对 Clear 不可见，
         //     但它 executed 已为 true，不属于漏删
-        for(;task_list_.used_size();) {
-            #if CONFIG_BG_DEBUG
-                uint64_t start_us = esp_timer_get_time();
-            #endif
-            task_list_.consume_front([&](BgTask& task) noexcept {
-                name = task.name;
-                task.Invoke();
-            });
-            #if CONFIG_BG_DEBUG
-                StatRecord(name.c_str(), static_cast<uint32_t>(esp_timer_get_time() - start_us));
-            #endif
+        while (task_list_.consume_front([this](BgTask& task) noexcept {
+                   RunOneTask(task);
+               })) {
         }
         processing_.store(false, std::memory_order_relaxed);
         if (task_list_.used_size()) {

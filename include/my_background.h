@@ -86,6 +86,7 @@ private:
 
     void SetTaskName(BgTask* slot, const char* name);
     void NotifyTaskAdded();
+    void RunOneTask(BgTask& task);   
     void BackgroundHandler();
 
 #if CONFIG_BG_DEBUG
