@@ -18,7 +18,7 @@ MyBackground::MyBackground()
             static_cast<MyBackground*>(arg)->BackgroundHandler();
         },
         "Bg_Task",
-        CONFIG_STACK_SIZE,
+        CONFIG_STACK_SIZE * 1024,
         this,
         CONFIG_BACKGROUND_TASKS_PRIORITY,
         &background_,

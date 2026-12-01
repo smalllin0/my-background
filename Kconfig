@@ -10,13 +10,12 @@ menu "MyBackground 组件配置"
                     - 高并发场景：  128
 
     config STACK_SIZE
-        int "后台任务栈大小，单位字节 (Stack size, bytes)"
-        range 2048 65536
-        default 10240
+        int "后台任务栈大小，单位KB"
+        range 4 20
+        default 10
         help
-            为后台任务分配的栈大小，单位字节 (bytes), 任务执行的 Run() 里如果调用 cJSON_Parse、std::string、
-            深层递归等，需要较大的栈。推荐：- JSON/字符串处理： 8192 ~ 12288 ; - 复杂 HTTP 处理： 12288 ~ 16384
-            运行期可用 uxTaskGetStackHighWaterMark 观察实际水位，通过 PrintBackgroundInfo 打印。
+            为后台任务分配的栈大小，单位KB, 任务执行的 Run() 里如果调用 cJSON_Parse、std::string、
+            深层递归等，需要较大的栈。运行期可通过 PrintBackgroundInfo 观察实际栈的水位，。
 
     config CORE_ID
         int "后台任务绑定的 CPU 核心 (Core affinity)"
