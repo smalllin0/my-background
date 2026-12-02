@@ -75,7 +75,7 @@ void MyBackground::PrintBackgroundInfo()
 
     UBaseType_t watermark_words = uxTaskGetStackHighWaterMark(bg.background_);
     uint32_t watermark_bytes = watermark_words * sizeof(StackType_t);
-    uint32_t total = CONFIG_STACK_SIZE;
+    uint32_t total = CONFIG_STACK_SIZE * 1024;      // Kconfig 是 KB，水位是字节
 
     if (watermark_bytes < (total >> 3)) {                               
         ESP_LOGE(TAG, "Stack watermark CRITICAL: %u/%u bytes free",     // 1/8
@@ -252,8 +252,12 @@ void MyBackground::BackgroundHandler()
         //   - used 链在消费期间始终可见，Clear 的 erase_if 能看到剩余任务
         //   - 只有"正在执行的那一个"在窗口期对 Clear 不可见，
         //     但它 executed 已为 true，不属于漏删
-        while (task_list_.consume_front([this](BgTask& task) noexcept {
+        //   - 回调返回 true = 重排（节点挂回队尾，不析构）；后台任务目前
+        //     一律"跑完即完成"，所以恒返回 false。要让任务自决去留时，
+        //     这里换成 return RunOneTask(task); 即可（需 Run 链返回 bool）
+        while (task_list_.consume_front([this](BgTask& task) noexcept -> bool {
                    RunOneTask(task);
+                   return false;
                })) {
         }
         processing_.store(false, std::memory_order_relaxed);
