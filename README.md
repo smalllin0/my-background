@@ -48,21 +48,19 @@ MyBackground::GetInstance().Schedule(
 ```cpp
 struct MyCtx { int fd; };
 
-void OnDone(void* arg, bool executed) {
+void OnDone(void* arg) {
     auto* ctx = static_cast<MyCtx*>(arg);
-    if (!executed) {
-        ESP_LOGW(TAG, "task dropped");
-    }
     delete ctx;
 }
 
 MyBackground::GetInstance().Schedule(
     "HandleConn",
-    [](void* arg) {
+    [](void* arg) -> bool {
         auto* ctx = static_cast<MyCtx*>(arg);
         // 执行耗时逻辑
+        return false;                        // false = 本次完成；true = 还有活，重排
     },
-    OnDone,                              // 可选清理回调
+    OnDone,                              // 可选清理回调，节点析构时调用一次
     new MyCtx{ fd }
 );
 ```
@@ -95,9 +93,10 @@ struct ReceiveTask : BgTask {
     }
 
 protected:
-    void Run() override {
+    bool Run() override {
         auto* d = get<Data>();
         // 处理 d->buf[0..d->len)
+        return false;      // false = 本次完成，析构；true = 还有活，重排回队尾
     }
 };
 
@@ -113,10 +112,45 @@ MyBackground::GetInstance().Schedule<ReceiveTask>(
 
 | 场景 | 行为 |
 |------|------|
-| 队列从空变非空 | 启动单次定时器，从此刻开始计时 |
-| 队列达到 `CONFIG_BG_BATCH_SIZE` | 立即唤醒后台，停掉定时器 |
-| 定时器到期（`CONFIG_BG_WAIT_MS`） | 唤醒后台处理剩余零散任务 |
-| 后台消费完队列 | 回睡；下个任务到达时重新计时 |
+| 任务入队 | 立刻 `xTaskNotifyGive`，后台空闲就马上跑（不攒批） |
+| 后台正在消费 | 新任务照常入队，notify 计数累积；回到等待点立即再醒 |
+| 一次消费结束仍有剩余 | 补一次 notify，保证不漏 |
+| 队列为空 | 回睡，等下一次通知 |
+
+## 任务去留：requeue
+
+任务函数的返回值就是"我这一趟干完没有"：
+
+| 返回 | 节点 | 对象 | 下一轮 |
+|------|------|------|--------|
+| `true` | 挂回 `used_` 队尾，**不析构** | `arg` / 内联数据原样保留 | 本轮其它任务跑完后会再次轮到 |
+| `false` | 归还 `free_` 槽位 | 析构，`FreeFn` / `~BgTask` 此时执行 | 不再运行 |
+
+典型用法是"一趟没干完，接着干"——比如 TCP 扫描把这一轮遍历中又攒出来的位一次处理干净：
+
+```cpp
+bool AsyncServer::TcpScanTask(void* arg) {
+    bool more = false;
+    registry_->ForEachLive([&](AsyncConnection* conn) {
+        /* ...处理这个连接的待办位... */
+        if (conn->Work() & kScanMask) more = true;   // 回调里又 Pend 了
+    });
+    return more;        // 还有活：重排，标记继续持有；否则析构退场
+}
+```
+
+**三条必须记住的规则**：
+
+1. **只在"现在确实还有活"时返回 `true`。** 恒 `true` 会让后台线程永远停在消费循环里、
+   回不到 `ulTaskNotifyTake` —— 整条线程被这一批占满，udp、accept、连接池清理、
+   HTTP handler 全部饿死。
+2. **`FreeFn` 不告诉你"跑过几轮"。** 它只在节点析构时调用一次：可能是任务自己返回
+   `false` 正常退场，也可能是还没轮到就被 `Clear()` 摘掉——两者无法区分。需要区分时，
+   在任务自己的 `Data` 里记状态（`AsyncServer::AcceptTask` 的 `delivered` 就是这么做的）。
+3. **`Clear()` 看不见正在执行的那一个。** 它结束前会把节点挂回队尾，于是节点落在
+   `Clear()` 之后残留。销毁资源前的正确顺序是：`Clear` → 等任务自己的 `*_running_`
+   标记落地（它会看到停止标志返回 `false`）→ 再 `Clear` 一次 → 才释放资源。
+   两个网络组件的 `End()` 都是这么写的，可以直接照抄。
 
 ## API
 
@@ -132,8 +166,8 @@ bool Schedule(const char* name, Args&&... args);
 | 参数 | 说明 |
 |------|------|
 | `name` | 任务名，用于 `Clear()`。长度 ≤ `CONFIG_BG_NAME_LEN - 1` |
-| `fn` | 任务执行函数，`void(void*)`，必须无捕获 |
-| `free` | 清理回调，`void(void*, bool executed)`，析构前调用 |
+| `fn` | 任务执行函数，`bool(void*)`，必须无捕获；返回 `true` 表示重排 |
+| `free` | 清理回调，`void(void*)`，节点析构前调用一次 |
 | `arg` | 传给 `fn` / `free` 的用户上下文 |
 
 返回 `false` 表示队列已满或后台任务创建失败，任务未提交。

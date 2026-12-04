@@ -37,10 +37,10 @@ menu "MyBackground 组件配置"
     config BG_NAME_LEN
         int "任务名最大长度，含终止符 (Task name max length)"
         range 6 30
-        default 10
+        default 11
         help
             任务名最大字节数（含 '\0'）。超过会被截断，影响 Clear() 按名匹配。
-            ★ 内存对齐建议：取值为 4*N - 2。这能让 name[] 结束位置正好落在 4 字节边界，
+            ★ 内存对齐建议：取值为 4*N - 1。这能让 name[] 结束位置正好落在 4 字节边界，
                使后面的 destroy 指针无需填充字节，节省内存。
 
     config BG_INLINE_DATA_SIZE
@@ -49,14 +49,30 @@ menu "MyBackground 组件配置"
         default 24
         help
             BgTask::Data 结构体 ≤ 该值时使用内联 storage 存储，
-            超过走堆分配。建议 16~3, 覆盖多数任务； 
+            超过走堆分配。建议 16~32, 覆盖多数任务； 
             高频任务控制在 该范围内 字节内可避免堆碎片。
 
     config BG_DEBUG
         bool "打印调试信息 (Log debug info)"
         default n
         help
-            启用后，将统计每秒完成任务信息，打印如下日志：
-            MyBackground: 1s: tasks=220 busy=23.3% cpu=22.9% peak=039 | TcpAccept x040/0138us RecvTask x040/3459us TcpSent x115/1004us TcpPoll x025/0048us
+            启用后，在约 1 秒的窗口统计后台执行情况并打印一行日志：
+            MyBackground: win=1030ms runs=221 peak=006/064 busy=76.1% work=75.1% | TcpAccept x116 avg137us TcpWorker x100 avg7600us
+
+            字段含义：
+              win    本窗口的真实时长。检查发生在消费循环结束处，所以只会 >= 1000 ms.
+
+              runs   本窗口内的执行次数。重排的任务每跑一轮都会计数，
+                     所以它是"执行次数"而不是"有多少个任务"。
+
+              peak   历史最大同时排队数（peak/MAX_BG_TASKS） 。
+                     
+              busy   后台线程被占用的墙钟时间占比，含调度、加锁、框架开销。
+
+              work   任务回调净耗时占比。含回调内部的阻塞等待，
+                     不等于 CPU 占用率；busy 与 work 的差值即框架开销。
+
+              name xN avgTus
+                     该任务名在本窗口内的执行次数与平均单次耗时（微秒）。
 
 endmenu

@@ -59,16 +59,16 @@ void MyBackground::PrintBackgroundInfo()
 
     auto& bg = MyBackground::GetInstance();
     auto task_size = CONFIG_MAX_BACKGROUND_TASKS;
-    auto current = task_list_.used_size();
-    auto left = task_size - current;
+    auto used  = task_list_.used_size();
+    auto left  = task_size - used;
     auto max_cnt = bg.max_tasks_count_.load(std::memory_order_relaxed);
 
     if (left <  (task_size >> 3)) {                                             
-        ESP_LOGE(TAG, "current: %u, peak: %u", (unsigned)current, (unsigned)max_cnt);    // 1/8
+        ESP_LOGE(TAG, "slots: %u/%u peak: %u", (unsigned)used, (unsigned)task_size, (unsigned)max_cnt);    // 1/8
     } else if (left < (task_size >> 2)) {                                            
-        ESP_LOGW(TAG, "current: %u, peak: %u", (unsigned)current, (unsigned)max_cnt);    // 1/4 
+        ESP_LOGW(TAG, "slots: %u/%u peak: %u", (unsigned)used, (unsigned)task_size, (unsigned)max_cnt);    // 1/4 
     } else {                                                                    
-        ESP_LOGI(TAG, "current: %u, peak: %u", (unsigned)current, (unsigned)max_cnt);
+        ESP_LOGI(TAG, "slots: %u/%u peak: %u", (unsigned)used, (unsigned)task_size, (unsigned)max_cnt);
     }
 
 
@@ -140,12 +140,12 @@ void MyBackground::NotifyTaskAdded()
 /// @brief 记录任务运行时间（us)
 void MyBackground::StatRecord(const char* name, uint32_t cost_us)
 {
-    ++stats_win_tasks_;
-    stats_win_cpu_us_ += cost_us;
+    ++stats_win_runs_;
+    stats_win_work_us_ += cost_us;
 
     for (uint8_t i = 0; i < stats_used_; ++i) {
         if (strncmp(stats_[i].name, name, CONFIG_BG_NAME_LEN) == 0) {
-            ++stats_[i].count;
+            ++stats_[i].runs;
             stats_[i].total_us += cost_us;
             return;
         }
@@ -156,9 +156,10 @@ void MyBackground::StatRecord(const char* name, uint32_t cost_us)
         NameStat& s = stats_[stats_used_++];
         strncpy(s.name, name, CONFIG_BG_NAME_LEN - 1);
         s.name[CONFIG_BG_NAME_LEN - 1] = '\0';
-        s.count    = 1;
+        s.runs     = 1;
         s.total_us = cost_us;
     }
+    if (cost_us > 10000) ESP_LOGW(TAG, "后台任务 %s 运行时间可能过长：%u us", name, cost_us);
 }
 
 /// @brief 统计显示
@@ -170,34 +171,42 @@ void MyBackground::StatDumpIfDue()
     const uint64_t elapsed = now - stats_win_start_us_;
     if (elapsed < kWindowUs) return;
 
-    char buf[192];
-    // cpu 用一位小数：0.4% 这种量级用整数百分比会被截成 0%
+    char buf[256];
+    // 百分比保留一位小数：0.4% 这种量级用整数百分比会被截成 0%
     unsigned busy_pm = static_cast<unsigned>(stats_win_busy_us_ * 1000 / elapsed);
-    unsigned cpu_pm  = static_cast<unsigned>(stats_win_cpu_us_ * 1000 / elapsed);
-    int n = snprintf(buf, sizeof(buf), "1s: tasks=%03u busy=%02u.%u%% cpu=%02u.%u%% peak=%03u |",
-                     static_cast<unsigned>(stats_win_tasks_),
+    unsigned work_pm = static_cast<unsigned>(stats_win_work_us_ * 1000 / elapsed);
+    // 窗口时长取真实值：检查点在消费循环结束处，只会 >= 1000ms（空闲时可能长得
+    // 多），写死 "1s" 会让百分比看起来对不上。百分比的分母本来就是 elapsed。
+    unsigned win_ms  = static_cast<unsigned>(elapsed / 1000);
+    // peak 用"历史最大同时排队数 / 队列容量"：一次读原子即可，不必再取列表锁。
+    // 队列在打印点必然是空的（循环已退出），实时占用没有意义，所以不单独报 slots。
+    int n = snprintf(buf, sizeof(buf),
+                     "win=%ums runs=%03u peak=%03u/%03u busy=%02u.%u%% work=%02u.%u%% |",
+                     win_ms,
+                     static_cast<unsigned>(stats_win_runs_),
+                     static_cast<unsigned>(max_tasks_count_.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(CONFIG_MAX_BACKGROUND_TASKS),
                      busy_pm / 10, busy_pm % 10,
-                     cpu_pm / 10,  cpu_pm % 10,
-                     static_cast<unsigned>(max_tasks_count_.load(std::memory_order_relaxed)));
+                     work_pm / 10, work_pm % 10);
 
     for (uint8_t i = 0; i < stats_used_ && n > 0 && n < static_cast<int>(sizeof(buf)); ++i) {
         const NameStat& s = stats_[i];
-        int w = snprintf(buf + n, sizeof(buf) - n, " %s*%03u/%04uus",
+        int w = snprintf(buf + n, sizeof(buf) - n, " %s x%03u avg%uus",
                          s.name,
-                         static_cast<unsigned>(s.count),
-                         static_cast<unsigned>(s.count ? s.total_us / s.count : 0));
+                         static_cast<unsigned>(s.runs),
+                         static_cast<unsigned>(s.runs ? s.total_us / s.runs : 0));
         if (w <= 0) break;
         n += w;
     }
     ESP_LOGI(TAG, "%s", buf);
 
     for (uint8_t i = 0; i < stats_used_; ++i) {
-        stats_[i].count    = 0;
+        stats_[i].runs     = 0;
         stats_[i].total_us = 0;
     }
-    stats_win_tasks_    = 0;
+    stats_win_runs_     = 0;
     stats_win_busy_us_  = 0;
-    stats_win_cpu_us_   = 0;
+    stats_win_work_us_  = 0;
     stats_win_start_us_ = now;
 }
 #endif  // CONFIG_BG_DEBUG
@@ -207,24 +216,27 @@ void MyBackground::StatDumpIfDue()
 // ============================================================
 
 /// @brief 执行单个任务；debug 时顺带记录耗时与名字
+/// @return 任务自己的去留决定（true = 还有活，重排回队尾）
 /// @note 把 #if CONFIG_BG_DEBUG 收进函数内部：变量的声明与使用始终落在同一分支，
 ///       调用点无条件。关闭调试时不存在"变量未声明"这类只在另一配置下才暴露的错误。
-void MyBackground::RunOneTask(BgTask& task)
+///       重排时槽位不析构，名字缓冲照常按"本轮"记录，统计里会看到同一个任务被多次计数。
+bool MyBackground::RunOneTask(BgTask& task)
 {
     #if CONFIG_BG_DEBUG
         const uint64_t t0 = static_cast<uint64_t>(esp_timer_get_time());
 
-        // 槽位在本函数返回后即被析构，名字必须先拷到栈缓冲
+        // 名字要先拷到栈缓冲：返回 false 时槽位在 consume_front 里就被析构了
         char name[CONFIG_BG_NAME_LEN];
         strncpy(name, task.name, CONFIG_BG_NAME_LEN - 1);
         name[CONFIG_BG_NAME_LEN - 1] = '\0';
 
-        task.Invoke();
+        const bool again = task.Invoke();
 
         StatRecord(name, static_cast<uint32_t>(
                              static_cast<uint64_t>(esp_timer_get_time()) - t0));
+        return again;
     #else
-        task.Invoke();
+        return task.Invoke();
     #endif
 }
 
@@ -248,16 +260,15 @@ void MyBackground::BackgroundHandler()
         #endif
 
         // 逐节点消费：
-        //   - 每个节点从 used 链弹出、执行、放回 free 链
+        //   - 每个节点从 used 链弹出、执行；返回 false 的析构并放回 free 链，
+        //     返回 true 的挂回 used_ 尾部（不析构），本轮其它节点先跑
         //   - used 链在消费期间始终可见，Clear 的 erase_if 能看到剩余任务
-        //   - 只有"正在执行的那一个"在窗口期对 Clear 不可见，
-        //     但它 executed 已为 true，不属于漏删
-        //   - 回调返回 true = 重排（节点挂回队尾，不析构）；后台任务目前
-        //     一律"跑完即完成"，所以恒返回 false。要让任务自决去留时，
-        //     这里换成 return RunOneTask(task); 即可（需 Run 链返回 bool）
+        //   - 只有"正在执行的那一个"在窗口期对 Clear 不可见；它是唯一可能
+        //     在 Clear 之后把节点挂回队尾的人，调用方必须"等它退出再清一次"
+        //   - 去留完全由任务自己决定：这里不做任何兜底，恒返回 true 的任务
+        //     会让本循环永不结束（后台线程被这一批占满，其余组件饿死）
         while (task_list_.consume_front([this](BgTask& task) noexcept -> bool {
-                   RunOneTask(task);
-                   return false;
+                   return RunOneTask(task);
                })) {
         }
         processing_.store(false, std::memory_order_relaxed);
@@ -265,7 +276,7 @@ void MyBackground::BackgroundHandler()
             xTaskNotifyGive(background_);
         }
         #if CONFIG_BG_DEBUG
-            stats_win_busy_us_ += static_cast<uint64_t>(esp_timer_get_time() - busy_start);
+            stats_win_busy_us_ += static_cast<uint64_t>(esp_timer_get_time() - busy_start);            
             StatDumpIfDue();
         #endif
     }
