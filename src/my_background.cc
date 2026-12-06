@@ -36,17 +36,28 @@ MyBackground::MyBackground()
 
 size_t MyBackground::Clear(const std::string& name)
 {
-    // 清空所有任务
+    // 1. 摘掉排队中的（正在执行的那个不在 used_ 里，这一步看不见它）
+    size_t count;
     if (name.empty()) {
-        size_t count = static_cast<size_t>(task_list_.used_size());
+        count = static_cast<size_t>(task_list_.used_size());
         task_list_.clear();
-        return count;
+    } else {
+        count = static_cast<size_t>(task_list_.erase_if([&](const BgTask& task) noexcept {
+            return name == task.name;
+        }));
     }
 
-    // 按名字清空指定任务
-    return static_cast<size_t>(task_list_.erase_if([&](const BgTask& task) noexcept {
-        return name == task.name;
-    }));
+    // 2. 给正在执行的那一个打标：它从 Run() 返回 true 时重排会被丢弃
+    {
+        portENTER_CRITICAL(&running_mux_);
+        BgTask* running = running_.load(std::memory_order_acquire);
+        if (running && (name.empty() || name == running->name)) {
+            running->cancelled.store(true, std::memory_order_release);
+        }
+        portEXIT_CRITICAL(&running_mux_);
+    }
+
+    return count;
 }
 
 // ============================================================
@@ -259,16 +270,15 @@ void MyBackground::BackgroundHandler()
             uint64_t busy_start = esp_timer_get_time();
         #endif
 
-        // 逐节点消费：
-        //   - 每个节点从 used 链弹出、执行；返回 false 的析构并放回 free 链，
-        //     返回 true 的挂回 used_ 尾部（不析构），本轮其它节点先跑
-        //   - used 链在消费期间始终可见，Clear 的 erase_if 能看到剩余任务
-        //   - 只有"正在执行的那一个"在窗口期对 Clear 不可见；它是唯一可能
-        //     在 Clear 之后把节点挂回队尾的人，调用方必须"等它退出再清一次"
-        //   - 去留完全由任务自己决定：这里不做任何兜底，恒返回 true 的任务
-        //     会让本循环永不结束（后台线程被这一批占满，其余组件饿死）
         while (task_list_.consume_front([this](BgTask& task) noexcept -> bool {
-                   return RunOneTask(task);
+                   running_.store(&task, std::memory_order_release);
+                   const bool again = RunOneTask(task);
+
+                   portENTER_CRITICAL(&running_mux_);
+                   bool cancelled = task.cancelled.load(std::memory_order_acquire);
+                   running_.store(nullptr, std::memory_order_release);
+                   portEXIT_CRITICAL(&running_mux_);
+                   return again && !cancelled;
                })) {
         }
         processing_.store(false, std::memory_order_relaxed);

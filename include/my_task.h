@@ -1,18 +1,20 @@
 #ifndef MY_TASK_H_
 #define MY_TASK_H_
 
+#include <atomic>
+#include <cstddef>
+
 #include "sdkconfig.h"
 
 
 /// @brief 任务运行函数
 /// @return true = 还有活没干完，请把本节点重排回队列尾部（不析构，下一轮再跑）；
 ///         false = 本次任务完成，析构节点并归还槽位
-/// @note 恒返回 true 会让后台线程一直在本批里轮转、永不回等待点（见 my_background.h）
+/// @note 恒返回 true 是忙轮询，不是"常驻"：线程永不回等待点，IDLE 会被看门狗
+///       抓、CPU 也降不下来（见 my_background.h 的调度策略）
 using RunFn  = bool (*)(void* arg);
+
 /// @brief 节点析构时的清理函数（节点只析构一次，不论跑过多少轮）
-/// @note 不再传 executed：requeue 让同一节点可跑任意多轮，退出时它必然"跑过"，
-///       这个标志对通用清理逻辑没有意义。需要区分"没来得及跑就被清掉"的任务，
-///       请在各自的 Data 里自己记状态。
 using FreeFn = void (*)(void* arg);
 
 /// @brief 后台任务基类
@@ -23,17 +25,14 @@ struct BgTask {
 
     using Destroyer = void (*)(void*, bool) noexcept;
 
-    void*   arg{nullptr};                       // 用户参数指针
-    bool    data_on_heap{false};                // 参数数据是否存放在堆上
-    char    name[CONFIG_BG_NAME_LEN]{};         // 任务名称（零初始化）
-    Destroyer destroy{nullptr};                 // 用户释放参数的函数
+    void*               arg{nullptr};                   // 用户参数指针
+    bool                data_on_heap{false};            // 参数数据是否存放在堆上
+    std::atomic<bool>   cancelled{false};               // 是否被 Clear 明确取消
+    char                name[CONFIG_BG_NAME_LEN]{};     // 任务名称（零初始化）
+    Destroyer           destroy{nullptr};               // 用户释放参数的函数
     alignas(std::max_align_t) std::byte storage[STORAGE_SIZE];
 
     /// @brief 后台任务运行入口
-    /// @return Run() 的返回值：true = 重排（节点挂回队尾，不析构）
-    /// @note 不记录"是否跑过"：重排让同一节点可以跑任意多轮，退出时必然跑过，
-    ///       这个状态对通用清理没有区分度。个别任务确实需要（比如"没来得及跑
-    ///       就被 Clear 掉"要代为收尾），请在它自己的 Data 里显式记。
     bool Invoke() {
         return Run();
     }
