@@ -91,6 +91,7 @@ public:
     /// @brief 清理任务
     /// @return 从队列里摘掉的节点数（正在执行的那一个只被标记、尚未析构，不计入）
     /// @note 任务被清理后不会再被重排，任务名为空字符串表示清空所有
+    /// @warning 正在运行的任务不会立即删除，如果此时析构会造成 UAF
     size_t Clear(const std::string& name);
 
     /// @brief 获取当前待处理任务数
