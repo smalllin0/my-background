@@ -11,7 +11,7 @@ menu "MyBackground 组件配置"
 
     config STACK_SIZE
         int "后台任务栈大小，单位KB"
-        range 4 20
+        range 4 64
         default 10
         help
             为后台任务分配的栈大小，单位KB, 任务执行的 Run() 里如果调用 cJSON_Parse、std::string、
