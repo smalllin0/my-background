@@ -1,11 +1,10 @@
 # my-background
 
-ESP32 轻量级后台任务调度组件。基于 `MyList` 固定容量对象池，支持零堆分配的任务调度、按名清理。适合从 lwIP 回调、高优先级业务代码等上下文快速提交任务，在单独的后台任务中**串行**执行。
+​	ESP32 轻量级后台任务调度组件。基于 `MyList` 固定容量对象池，支持任务调度、按名清理。适合从 lwIP 回调、高优先级业务代码等上下文快速提交任务，在单独的后台任务中**串行**执行。使用 `RunFn` 重载可做到零堆分配；`std::function<void()>` 重载因 `std::function` 体积可能有一次堆分配。
 
 ## 特性
 
-- **零动态内存**：任务槽位编译期固定；`Data ≤ CONFIG_BG_INLINE_DATA_SIZE`
-  时内联存储，不触发 `new`
+- **低动态内存**：任务槽位编译期固定；`Data ≤ CONFIG_BG_INLINE_DATA_SIZE`时内联存储，不触发 `new`（`RunFn` 路径可严格零堆；`std::function` 重载通常超出内联阈值而走一次堆，节点析构时自动释放）
 - **锁外构造 / 析构**：任务的构造、执行、清理都在 `MyList` 锁外完成
 - **入队即唤醒**：`Schedule` 成功后立刻 `xTaskNotifyGive`，后台空闲就马上跑；正忙时通知计数累积，消费完本批回到等待点会立刻再醒，任务不丢
 - **可清理**：`Clear(name)` 按任务名删除尚未执行的任务，并取消同名正在执行那个的重排
@@ -17,7 +16,7 @@ ESP32 轻量级后台任务调度组件。基于 `MyList` 固定容量对象池�
 my-background/
 ├── include/
 │   ├── my_background.h   # MyBackground 类
-│   └── my_task.h         # BgTask / TaskWrapper
+│   └── my_task.h         # BgTask / TaskWrapper / FunctionalTask
 ├── src/my_background.cc
 ├── Kconfig
 └── README.md
@@ -25,9 +24,24 @@ my-background/
 
 依赖：`my-linklist`（提供 `MyList<T, N>`）。
 
-## 快速上手
+## 使用指南
 
-### 1. 提交无参任务
+### 1. 提交一次性任务（推荐）
+
+`std::function<void()>` 重载最省事：可带捕获，跑完即结束。
+
+```cpp
+#include "my_background.h"
+
+int fd = 3;
+MyBackground::GetInstance().Schedule("HandleFd", [fd]() {
+    ESP_LOGI("App", "handle fd=%d", fd);
+});
+```
+
+该重载把回调打包进 `FunctionalTask`，`std::function` 本体若超过`CONFIG_BG_INLINE_DATA_SIZE`（默认 24 字节，通常放不下）会走一次堆分配，节点析构时自动释放。需要**严格零堆**时用下面的 `RunFn` + `arg` 方式。
+
+### 1b. 提交无参任务（零堆）
 
 ```cpp
 #include "my_background.h"
@@ -105,18 +119,18 @@ MyBackground::GetInstance().Schedule<ReceiveTask>(
 ## 调度策略
 
 | 场景 | 行为 |
-|------|------|
+|:----:|------|
 | 任务入队 | 立刻 `xTaskNotifyGive`，后台空闲就马上跑（不攒批） |
 | 后台正在消费 | 新任务照常入队，notify 计数累积；回到等待点立即再醒 |
 | 一次消费结束仍有剩余 | 补一次 notify，保证不漏 |
 | 队列为空 | 回睡，等下一次通知 |
 
-## 任务去留：requeue
+## 任务重载：requeue
 
 任务函数的返回值语义——"重入"：适合常驻
 
 | 返回 | 节点 | 对象 | 下一轮 |
-|------|------|------|--------|
+|:----:|------|------|--------|
 | `true` | 挂回 `used_` 队尾，**不析构** | `arg` / 内联数据原样保留 | 本轮其它任务跑完后会再次轮到 |
 | `false` | 归还 `free_` 槽位 | 析构，`FreeFn` / `~BgTask` 此时执行 | 不再运行 |
 
@@ -133,32 +147,40 @@ bool AsyncServer::TcpScanTask(void* arg) {
 }
 ```
 
-**四条必须记住的规则**：
+**组件运用规则**：
 
-1. **只在"这一棒还没干完"时返回 `true`。** 恒 `true` 不是"常驻"，是**忙轮询**：线程永不回到 `ulTaskNotifyTake`、永不阻塞。本工程开着 IDLE 看门狗检查（`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0`），几秒内就会刷 `task_wdt` 报警，同时 CPU 占满、功耗翻几倍。要周期行为，用 `esp_timer` / `xTimer` 定时 `Schedule`、跑完返回 `false`（`ConnPool::StartReaper` 就是这么做的）。
-2. **`Run()` 里不要阻塞。** 后台是单线程单消费者：一个任务卡在 `Run()` 里等信号量、等网络，队列里所有其它任务（Accept、HTTP handler、连接池清理）就全排在它后面。需要一个"会阻塞等待的常驻 worker"，请自己 `xTaskCreate`，别把这条线程占住。
-3. **`FreeFn` 不告诉你"跑过几轮"。** 它只在节点析构时调用一次：可能是任务自己返回`false` 正常退场，也可能是还没轮到就被 `Clear()` 摘掉——两者无法区分。需要区分时，在任务自己的 `Data` 里记状态（`AsyncServer::AcceptTask` 的 `delivered` 就是这么做的）。
-4. **`Clear(name)` 之后该名字不会再有下一轮。** `Clear` 除了摘掉排队中的节点，还会给"正在执行的那一个"打 `cancelled` 标：它从 `Run()` 返回 `true` 时重排被丢弃，节点就地析构（`FreeFn` 照常执行）。所以释放资源前的顺序是：`Clear` 一次 → 等任务自己的节点计数归零（节点析构时才减）→ 释放资源。不要再写"清一次 + 给它一拍"的循环补清 —— 那是 `cancelled` 之前的写法。仍有一小段空窗（节点已从队列摘下、`running_` 尚未发布；或已定去留、尚未挂回队尾），落在空窗里的 `Clear` 标记不到它，它会多跑一轮；任务只要在进场处检查自己的停止标志，这一轮就没有任何副作用。两个网络组件的 `End()` 都是这个模式，可以照抄。
+1. **只在"这一任务还没干完"时返回 `true`。** 恒 `true` 不是"常驻"，是**忙轮询**：线程永不回到 `ulTaskNotifyTake`、永不阻塞。本工程开着 IDLE 看门狗检查（`CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0`），几秒内就会刷 `task_wdt` 报警，同时 CPU 占满、功耗翻几倍。要周期行为，用 `esp_timer` / `xTimer` 定时 `Schedule`、跑完返回 `false`（`ConnPool::StartReaper` 就是这么做的）。
+2. **`Run()` 里不要阻塞。** 后台是单线程单消费者：一个任务卡在 `Run()` 里等信号量、等网络，队列里所有其它任务（Accept、HTTP handler、连接池清理）就全排在它后面。需要一个"会阻塞等待的常驻 worker"，请自己 `xTaskCreate`，别把这条线程占住；或者将任务切分成多个任务，检测条件满足时调度第二项任务接续运行。
+3. **`FreeFn` 不告诉你"跑过几轮"。** 它只在节点析构时调用一次：可能是任务自己返回`false` 正常退场，也可能是还没轮到就被 `Clear()` 摘掉——两者无法区分。需要区分时，在任务自己的 `Data` 里记状态。
+4. **`Clear(name)` 之后该名字不会再有下一轮。** `Clear` 除了摘掉排队中的节点，还会给"正在执行的那一个"打 `cancelled` 标：它从 `Run()` 返回 `true` 时重排被丢弃，节点就地析构（`FreeFn` 照常执行）。所以释放资源前的顺序是：`Clear` 一次 → 等任务自己的节点计数归零（节点析构时才减）→ 释放资源。仍有一小段空窗（节点已从队列摘下、`running_` 尚未发布；或已定去留、尚未挂回队尾），落在空窗里的 `Clear` 标记不到它，它会多跑一轮；任务只要在进场处检查自己的停止标志，这一轮就没有任何副作用。
 
 ## API
 
 ### `Schedule`
 
 ```cpp
+// 一次性任务：可带捕获，跑完即析构（内部用 FunctionalTask）
+bool Schedule(const char* name, std::function<void()> fn);
+
+// 函数指针任务：一次入队，靠返回值决定去留（零堆）
 bool Schedule(const char* name, RunFn fn, FreeFn free = nullptr, void* arg = nullptr);
 
+// 通用派生任务接口
 template <typename T, typename... Args>
 bool Schedule(const char* name, Args&&... args);
 ```
 
-| 参数 | 说明 |
-|------|------|
-| `name` | 任务名，用于 `Clear()`。长度 ≤ `CONFIG_BG_NAME_LEN - 1` |
-| `fn` | 任务执行函数，`bool(void*)`，必须无捕获；返回 `true` 表示重排 |
-| `free` | 清理回调，`void(void*)`，节点析构前调用一次 |
-| `arg` | 传给 `fn` / `free` 的用户上下文 |
+| 重载 | 参数 | 说明 |
+|:----:|:----:|------|
+| `std::function<void()>` | `name` | 任务名，用于 `Clear()`。长度 ≤ `CONFIG_BG_NAME_LEN - 1` |
+| | `fn` | 无参回调，可带捕获；只执行一次，不重排。捕获对象随节点析构释放 |
+| `RunFn` | `name` | 同上 |
+| | `fn` | 执行函数 `bool(void*)`，必须无捕获；返回 `true` 表示重排 |
+| | `free` | 清理回调 `void(void*)`，节点析构前调用一次 |
+| | `arg` | 传给 `fn` / `free` 的用户上下文 |
 
-返回 `false` 表示队列已满或后台任务创建失败，任务未提交。
+三个重载都返回 `false` 表示队列已满或后台任务创建失败，任务未提交。
+需要"跑完重排"时用 `RunFn` 重载并让 `fn` 返回 `true`，`std::function<void()>` 重载不支持重排。
 
 ### `Clear`
 
@@ -197,7 +219,7 @@ void PrintBackgroundInfo();
 通过 `idf.py menuconfig` → `MyBackground 组件配置` 修改：
 
 | 宏 | 默认值 | 说明 |
-|-----|-------|------|
+|-----|:-----:|------|
 | `CONFIG_MAX_BACKGROUND_TASKS` | 64 | 队列容量（槽位数），每槽 `sizeof(BgTask)` |
 | `CONFIG_STACK_SIZE` | 10 | 后台任务栈（KB，代码里 `× 1024`） |
 | `CONFIG_CORE_ID` | 0 | 绑定核心（`-1` = 不绑定） |
@@ -205,7 +227,6 @@ void PrintBackgroundInfo();
 | `CONFIG_BG_NAME_LEN` | 11 | 任务名最大长度（含 `\0`） |
 | `CONFIG_BG_INLINE_DATA_SIZE` | 24 | `Data` 内联存储上限（字节），超出走堆 |
 | `CONFIG_BG_DEBUG` | n | 每秒打印一行执行统计 |
-| `CONFIG_BG_INLINE_DATA_SIZE` | 32 | `Data` 内联区大小（字节） |
 | `CONFIG_BG_DISPLAY_TASK_HANDLE_COMPLETE` | n | 是否打印任务完成日志 |
 
 ## 使用建议
@@ -228,23 +249,27 @@ if (!ok) {
 }
 ```
 
-### 4. 只传无捕获 lambda
+### 4. 带捕获的 lambda
+
+`RunFn` 重载要求无捕获（要转成函数指针）；带捕获的直接走 `std::function<void()>` 重载，不必再手工 `new Ctx`：
 
 ```cpp
-// ❌ 编译失败：带捕获的 lambda 无法转成函数指针
-MyBackground::GetInstance().Schedule("X", [&](void*) { ... });
+int a = 42;
 
-// ✅ 无捕获
-MyBackground::GetInstance().Schedule("X", [](void*) { ... });
+// ✅ 一次性任务：捕获 lambda，跑完自动释放
+MyBackground::GetInstance().Schedule("X", [a]() { /* 用 a */ });
 
-// ✅ 需要捕获 → 走 arg
+// ✅ 需要重排 → RunFn + arg（无捕获 lambda）
 struct Ctx { int a; };
 MyBackground::GetInstance().Schedule(
     "X",
-    [](void* p) { auto* c = static_cast<Ctx*>(p); /* c->a */ },
+    [](void* p) -> bool { auto* c = static_cast<Ctx*>(p); /* c->a */ return false; },
     nullptr,
     new Ctx{42}
 );
+
+// ❌ 编译失败：带捕获的 lambda 无法转成 RunFn（函数指针）
+MyBackground::GetInstance().Schedule("X", [&](void*) { ... });
 ```
 
 ### 5. 后台任务内慎调 `Schedule`
@@ -269,8 +294,7 @@ FIFO。`Schedule` 顺序提交，后台按入队顺序执行。
 
 **Q：`Clear` 会中断正在执行的任务吗？**
 
-不会打断当前这一轮，但会取消它的重排：`Clear` 给正在执行的同名节点打 `cancelled
-标，它返回 `true` 时节点直接析构、不再挂回队尾。所以 `Clear` 是"到此为止"，不是"立刻停下"。
+不会打断当前这一轮，但会取消它的重排：`Clear` 给正在执行的同名节点打 `cancelled`标，它返回 `true` 时节点直接析构、不再挂回队尾。所以 `Clear` 是"到此为止"，不是"立刻停下"。
 
 **Q：`Schedule` 之后后台什么时候醒？**
 
@@ -282,7 +306,7 @@ FIFO。`Schedule` 顺序提交，后台按入队顺序执行。
 
 **Q：`Data` 能带多大？**
 
-≤ `CONFIG_BG_INLINE_DATA_SIZE`（默认 32 字节）走内联；超过走堆分配。高频任务建议控制在 32 字节内，避免堆碎片。
+≤ `CONFIG_BG_INLINE_DATA_SIZE`（默认 24 字节）走内联；超过走堆分配。高频任务建议控制在 24 字节内，避免堆碎片。
 
 **Q：可以在 ISR 里 `Schedule` 吗？**
 
