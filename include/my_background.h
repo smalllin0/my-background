@@ -4,6 +4,7 @@
 #include <atomic>
 #include <string>
 #include <string.h>
+#include <functional>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
@@ -66,6 +67,17 @@ public:
     /// @param arg  传给 fn 和 free 的用户上下文指针
     bool Schedule(const char* name, RunFn fn, FreeFn free = nullptr, void* arg = nullptr) {
         return Schedule<TaskWrapper>(name, arg, fn, free);
+    }
+
+    /// @brief 调度 function 函数任务（便捷接口）
+    /// @param name 任务名，用于 Clear()
+    /// @param fn   无参回调，可带捕获（由 std::function 持有捕获对象）；
+    ///             只执行一次，返回后节点即析构并释放捕获对象
+    /// @return true = 已入队；false = name/fn 非法或队列已满
+    /// @note 需要"跑完重排"时用 Schedule(name, RunFn, ...) 或模板接口返回 true。
+    bool Schedule(const char* name, std::function<void()> fn) {
+        if (!fn || name == nullptr) return false;
+        return Schedule<FunctionalTask>(name, std::move(fn));
     }
 
     /// @brief 通用调度接口

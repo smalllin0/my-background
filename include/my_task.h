@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <functional>
 
 #include "sdkconfig.h"
 
@@ -106,5 +107,25 @@ protected:
     }
 };
 
+/// @brief 函数任务：包装 std::function<void()，跑完即结束（不重排）
+/// @note 供 MyBackground::Schedule(name, std::function<void()>) 使用。
+///       回调可带捕获（std::function 会自行持有捕获对象）；std::function 本体
+///       通过 emplace<Data>() 内联或堆存储，节点析构时由 destroy 自动销毁。
+struct FunctionalTask : BgTask {
+    struct Data {
+        std::function<void()> f;
+    };
+
+    explicit FunctionalTask(std::function<void()> fn) {
+        emplace<Data>(std::move(fn));
+    }
+
+protected:
+    bool Run() override {
+        auto* d = get<Data>();
+        if (d && d->f) d->f();
+        return false;   // void() 回调不提供去留决定，跑完即析构
+    }
+};
 
 #endif /* MY_TASK_H_ */
