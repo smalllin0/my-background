@@ -28,7 +28,7 @@ my-background/
 
 ### 1. 提交一次性任务（推荐）
 
-`std::function<void()>` 重载最省事：可带捕获，跑完即结束。
+`std::function<void()>` 重载省事：可带捕获，跑完即结束。
 
 ```cpp
 #include "my_background.h"
@@ -130,7 +130,7 @@ MyBackground::GetInstance().Schedule<ReceiveTask>(
 任务函数的返回值语义——"重入"：适合常驻
 
 | 返回 | 节点 | 对象 | 下一轮 |
-|:----:|------|------|--------|
+|:----:|:----:|:----:|:------:|
 | `true` | 挂回 `used_` 队尾，**不析构** | `arg` / 内联数据原样保留 | 本轮其它任务跑完后会再次轮到 |
 | `false` | 归还 `free_` 槽位 | 析构，`FreeFn` / `~BgTask` 此时执行 | 不再运行 |
 
@@ -218,7 +218,7 @@ void PrintBackgroundInfo();
 
 通过 `idf.py menuconfig` → `MyBackground 组件配置` 修改：
 
-| 宏 | 默认值 | 说明 |
+| 配置项 | 默认值 | 说明 |
 |-----|:-----:|------|
 | `CONFIG_MAX_BACKGROUND_TASKS` | 64 | 队列容量（槽位数），每槽 `sizeof(BgTask)` |
 | `CONFIG_STACK_SIZE` | 10 | 后台任务栈（KB，代码里 `× 1024`） |
@@ -237,14 +237,12 @@ void PrintBackgroundInfo();
 
 ### 2. `free` 回调必须 noexcept
 
-`free` 在 `BgTask` 析构中调用，而析构是 `noexcept` 的。
-所有资源释放逻辑必须保证不抛异常。
+`free` 在 `BgTask` 析构中调用，而析构是 `noexcept` 的。所有资源释放逻辑必须保证不抛异常。
 
 ### 3. `Schedule` 失败时手动释放资源
 
 ```cpp
-auto ok = MyBackground::GetInstance().Schedule("Recv", run, free, arg);
-if (!ok) {
+if (!MyBackground::GetInstance().Schedule("Recv", run, free, arg)) {
     free(arg, false);   // 队列满，手动清理，避免泄漏
 }
 ```
@@ -284,38 +282,38 @@ MyBackground::GetInstance().Schedule("X", [&](void*) { ... });
 
 ## 常见问题
 
-**Q：队列满了怎么办？**
+**队列满**
 
 `Schedule` 返回 `false`。调用方需决定丢弃、等待还是旁路。建议同步执行 `free(arg, false)` 避免泄漏。
 
-**Q：任务执行顺序是什么？**
+**任务执行顺序**
 
 FIFO。`Schedule` 顺序提交，后台按入队顺序执行。
 
-**Q：`Clear` 会中断正在执行的任务吗？**
+**`Clear` 会中断正在执行的任务？**
 
 不会打断当前这一轮，但会取消它的重排：`Clear` 给正在执行的同名节点打 `cancelled`标，它返回 `true` 时节点直接析构、不再挂回队尾。所以 `Clear` 是"到此为止"，不是"立刻停下"。
 
-**Q：`Schedule` 之后后台什么时候醒？**
+**`Schedule` 之后**
 
 立即唤醒。`NotifyTaskAdded` 在入队成功后直接 `xTaskNotifyGive`；后台正忙时通知计数累积，消费完当前这一批回到 `ulTaskNotifyTake` 会立刻再醒，不会丢任务。（早期版本的"攒批唤醒"及其 `CONFIG_BG_BATCH_SIZE` /`CONFIG_BG_WAIT_MS` 已经移除。）
 
-**Q：`BgTask` 派生类为什么不能加成员变量？**
+**`BgTask` 派生类为什么不能加成员变量**
 
 `MyList` 槽位大小是 `sizeof(BgTask)` 固定值，`Schedule` 在其上placement new。派生类超出会越界。所有数据放进 `Data`，通过`emplace<Data>()` 打包。
 
-**Q：`Data` 能带多大？**
+**`Data` 大小**
 
 ≤ `CONFIG_BG_INLINE_DATA_SIZE`（默认 24 字节）走内联；超过走堆分配。高频任务建议控制在 24 字节内，避免堆碎片。
 
-**Q：可以在 ISR 里 `Schedule` 吗？**
+**可以在 ISR 里 `Schedule` 吗？**
 
 不可以。`Schedule` 内部用了 `std::mutex`，ISR 里不能用。ISR 应先通过 `xTaskNotifyFromISR` 转到普通线程，再 `Schedule`。
 
-**Q：任务执行完 `Data` 怎么释放？**
+**任务执行完 `Data` 释放**
 
 `BgTask` 基类析构时通过 `destroy` 函数指针自动清理——如果内联存储，调 `Data::~Data()`；如果堆存储，`delete`。**子类析构里不需要手动调 `destroy`**，只需要写业务资源（如 `pbuf_free`、`free`）的释放。
 
-**Q：如果后台任务创建失败会怎样？**
+**后台任务创建失败怎么办**
 
 `Schedule` 会返回 `false`——所有后续任务被拒绝，不再静默堆积。此时系统通常已处于不可恢复状态，应由上层决定如何处理（重启、降级、上报）。

@@ -18,41 +18,7 @@ struct BgLock {
     void unlock() noexcept { portEXIT_CRITICAL(&mux); }
 };
 
-
-/// @brief 后台任务管理类
-///
-/// 【调度策略】
-///   - 入队即唤醒：每个任务入队后立刻 xTaskNotifyGive，后台线程空闲就马上跑
-///   - bg 正忙时 notify 计数累积，消费完当前批回到等待点会立即再醒，任务不丢
-///
-/// 【去留由任务自己决定（requeue）】
-///   - 任务函数返回 true：节点挂回 used_ 尾部、**不析构**，arg / 内联数据原样保留；
-///     本轮其它任务先跑，之后它再轮到 —— 适合"一趟没干完，接着干"的工作棒
-///   - 返回 false：析构节点、归还槽位，清理回调（FreeFn / destroy）此时才执行
-///   - 重排期间节点仍在 used_ 里，Clear() 能摘掉它；**正在执行的那一个**虽然
-///     也不在 used_ 里，但 Clear() 会按 running_ 单独给它打 cancelled 标，
-///     它返回 true 时重排被丢弃 —— 所以 Clear(name) 之后该名字不会再有下一轮，
-///     调用方"先 Clear 再释放资源"不必再循环补清
-///   - 唯一的空窗是"已从 used_ 摘下、尚未发布 running_"与"已定去留、尚未挂回"
-///     这两小段：落在空窗里的 Clear 只标记不到它，它会多跑一轮。任务若能自行
-///     观察停止标志（如 AsyncServer::stopping_），这一轮会在进场处直接退出
-///   - **恒返回 true 不是"常驻"，是忙轮询**：线程永不回到 ulTaskNotifyTake、
-///     永不阻塞。本工程开着 CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0，IDLE 会被
-///     饿死，5 秒后 task_wdt 报警（PANIC 未开，不重启，但会持续刷堆栈）；
-///     同时 CPU 占满、功耗翻几倍。只有"这一棒还没干完"才返回 true
-///   - **Run 里不要阻塞**：后台是单线程单消费者，一个任务卡在 Run 里等信号量/
-///     等网络，队列里其它任务（Accept、HTTP handler、连接池清理）就全都排在它
-///     后面 —— 这才是真正的饿死。需要"会阻塞等待的常驻 worker"，请自己
-///     xTaskCreate，这条线程只负责"短任务、尽快返回"
-///   - 需要周期行为时用 esp_timer / xTimer 定时 Schedule，跑完返回 false
-///     （ConnPool::StartReaper 就是定时器节拍，不是靠恒返回 true）
-///
-/// 【线程安全】
-///   - task_list_ 内部自带锁
-///   - max_tasks_count_ 为 std::atomic
-///   - running_ 的"取值 → 解引用 → 清空"由 running_mux_ 保护（只覆盖解引用那一
-///     小段，不覆盖 Run()），所以 Clear 解引用到的节点必然是活对象
-///   - Schedule 可从任意线程调用
+/// @brief 后台任务调度器
 class MyBackground {
 public:
     static MyBackground& GetInstance() {
@@ -138,15 +104,12 @@ private:
     void BackgroundHandler();
 
 #if CONFIG_BG_DEBUG
-    // ------------------------------------------------------------
-    // 运行统计（仅后台线程写，单消费者，无需加锁）
-    //
-    // 为什么不用"每个任务打一行日志"：日志打印属于慢速操作
+
     static constexpr uint8_t kMaxStatNames = 8;
 
     struct NameStat {
         char     name[CONFIG_BG_NAME_LEN];
-        uint32_t runs;          // 执行次数：重排会重复计数，不是"多少个任务"
+        uint32_t runs;                  // 执行次数：重排会重复计数，不是"多少个任务"
         uint32_t total_us;
     };
 
@@ -161,11 +124,11 @@ private:
     void StatDumpIfDue();
 #endif
 
+    std::atomic<bool>                           bg_creating_{false};    // 后台任务重建的原子占位锁（不用 std::mutex：OOM 时 lock 会抛异常 abort）
     std::atomic<bool>                           processing_{false};
+    portMUX_TYPE                                running_mux_ = portMUX_INITIALIZER_UNLOCKED;
     std::atomic<size_t>                         max_tasks_count_{0};    // 历史最大任务数
     std::atomic<BgTask*>                        running_{nullptr};      // 正在运行的任务
-    portMUX_TYPE                                running_mux_ = portMUX_INITIALIZER_UNLOCKED;
-    std::atomic<bool>                           bg_creating_{false};    // 后台任务重建的原子占位锁（不用 std::mutex：OOM 时 lock 会抛异常 abort）
     std::atomic<TaskHandle_t>                   background_{nullptr};   // 后台任务句柄
     MyList<BgTask, CONFIG_MAX_BACKGROUND_TASKS, BgLock> task_list_;     // 后台任务列表
 };
