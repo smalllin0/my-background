@@ -2,7 +2,6 @@
 #define _MY_BACKGROUND_H_
 
 #include <atomic>
-#include <mutex>
 #include <string>
 #include <string.h>
 #include <functional>
@@ -166,7 +165,7 @@ private:
     std::atomic<size_t>                         max_tasks_count_{0};    // 历史最大任务数
     std::atomic<BgTask*>                        running_{nullptr};      // 正在运行的任务
     portMUX_TYPE                                running_mux_ = portMUX_INITIALIZER_UNLOCKED;
-    std::mutex                                  bg_create_mux_;         // 保护后台任务重建
+    std::atomic<bool>                           bg_creating_{false};    // 后台任务重建的原子占位锁（不用 std::mutex：OOM 时 lock 会抛异常 abort）
     std::atomic<TaskHandle_t>                   background_{nullptr};   // 后台任务句柄
     MyList<BgTask, CONFIG_MAX_BACKGROUND_TASKS, BgLock> task_list_;     // 后台任务列表
 };

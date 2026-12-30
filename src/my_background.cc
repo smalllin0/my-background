@@ -20,9 +20,18 @@ bool MyBackground::EnsureBackgroundTask()
     // 快路径：任务已就绪
     if (background_.load(std::memory_order_acquire) != nullptr) return true;
 
-    // 慢路径：加锁重建，双重检查避免并发线程重复创建
-    std::lock_guard<std::mutex> lock(bg_create_mux_);
-    if (background_.load(std::memory_order_relaxed) != nullptr) return true;
+    // 慢路径：原子占位，避免并发线程重复创建。
+    // 不用 std::mutex：内存耗尽时 pthread mutex 初始化/lock 失败会抛
+    // std::system_error，而 ESP-IDF 无异常支持直接 abort()，把软失败变成整机崩溃。
+    bool expected = false;
+    if (!bg_creating_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        // 已有线程正在创建，稍等几 tick 看结果，避免本次 Schedule 白丢
+        for (int i = 0; i < 3; ++i) {
+            if (background_.load(std::memory_order_acquire) != nullptr) return true;
+            vTaskDelay(1);
+        }
+        return background_.load(std::memory_order_acquire) != nullptr;
+    }
 
     TaskHandle_t h = nullptr;
     auto result = xTaskCreatePinnedToCore(
@@ -36,14 +45,16 @@ bool MyBackground::EnsureBackgroundTask()
         &h,
         CONFIG_CORE_ID == -1 ? tskNO_AFFINITY : CONFIG_CORE_ID
     );
-    if (result != pdPASS) {
+    bool ok = (result == pdPASS);
+    if (ok) {
+        // 任务在收到第一个通知前只会阻塞在 ulTaskNotifyTake，这里先发布句柄再让
+        // Schedule 的 NotifyTaskAdded 唤醒它，因此不会出现在句柄可见前被使用的窗口
+        background_.store(h, std::memory_order_release);
+    } else {
         ESP_LOGE(TAG, "Failed to create background manager task.");
-        return false;
     }
-    // 任务在收到第一个通知前只会阻塞在 ulTaskNotifyTake，这里先发布句柄再让
-    // Schedule 的 NotifyTaskAdded 唤醒它，因此不会出现在句柄可见前被使用的窗口
-    background_.store(h, std::memory_order_release);
-    return true;
+    bg_creating_.store(false, std::memory_order_release);
+    return ok;
 }
 
 // ============================================================
