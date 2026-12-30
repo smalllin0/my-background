@@ -2,6 +2,7 @@
 #define _MY_BACKGROUND_H_
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <string.h>
 #include <functional>
@@ -89,7 +90,8 @@ public:
                       "任务不能添加成员变量，需要时只能放入 Data 结构中并使用 emplace<Data> 打包");
         static_assert(alignof(T) <= alignof(BgTask), "继承任务 alignment too strict");
 
-        if (!background_) return false;
+        // 后台任务可能因内存紧张在构造时创建失败，这里按需重建（带锁、幂等）
+        if (!EnsureBackgroundTask()) return false;
         auto ok = task_list_.construct([&](BgTask* slot) noexcept {
             new (slot) T(std::forward<Args>(args)...);
             SetTaskName(slot, name);
@@ -112,7 +114,8 @@ public:
     /// @brief 当前线程是否就是后台任务线程
     /// @note 供 End() / 析构判断"能不能等自己"：在后台线程上等待自己会直接卡死
     bool OnBackgroundThread() const {
-        return background_ && xTaskGetCurrentTaskHandle() == background_;
+        TaskHandle_t h = background_.load(std::memory_order_acquire);
+        return h && xTaskGetCurrentTaskHandle() == h;
     }
 
     /// @brief 打印后台信息（调试用）
@@ -125,6 +128,9 @@ private:
     MyBackground(const MyBackground&) = delete;
     MyBackground& operator=(const MyBackground&) = delete;
 
+    /// @brief 确保后台任务存在；构造时若因内存不足创建失败，后续 Schedule 会按需重建
+    /// @return true = 后台任务已就绪，false = 仍无法创建（如内存仍不足）
+    bool EnsureBackgroundTask();
     void SetTaskName(BgTask* slot, const char* name);
     void NotifyTaskAdded();
     /// @brief 执行单个任务
@@ -160,7 +166,8 @@ private:
     std::atomic<size_t>                         max_tasks_count_{0};    // 历史最大任务数
     std::atomic<BgTask*>                        running_{nullptr};      // 正在运行的任务
     portMUX_TYPE                                running_mux_ = portMUX_INITIALIZER_UNLOCKED;
-    TaskHandle_t                                background_{nullptr};   // 后台任务句柄
+    std::mutex                                  bg_create_mux_;         // 保护后台任务重建
+    std::atomic<TaskHandle_t>                   background_{nullptr};   // 后台任务句柄
     MyList<BgTask, CONFIG_MAX_BACKGROUND_TASKS, BgLock> task_list_;     // 后台任务列表
 };
 

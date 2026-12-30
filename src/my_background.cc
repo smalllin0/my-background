@@ -12,7 +12,19 @@
 
 MyBackground::MyBackground()
 {
-    // 创建后台管理任务（使用 task notify 触发）
+    EnsureBackgroundTask();
+}
+
+bool MyBackground::EnsureBackgroundTask()
+{
+    // 快路径：任务已就绪
+    if (background_.load(std::memory_order_acquire) != nullptr) return true;
+
+    // 慢路径：加锁重建，双重检查避免并发线程重复创建
+    std::lock_guard<std::mutex> lock(bg_create_mux_);
+    if (background_.load(std::memory_order_relaxed) != nullptr) return true;
+
+    TaskHandle_t h = nullptr;
     auto result = xTaskCreatePinnedToCore(
         [](void* arg) {
             static_cast<MyBackground*>(arg)->BackgroundHandler();
@@ -21,13 +33,17 @@ MyBackground::MyBackground()
         CONFIG_STACK_SIZE * 1024,
         this,
         CONFIG_BACKGROUND_TASKS_PRIORITY,
-        &background_,
+        &h,
         CONFIG_CORE_ID == -1 ? tskNO_AFFINITY : CONFIG_CORE_ID
     );
     if (result != pdPASS) {
         ESP_LOGE(TAG, "Failed to create background manager task.");
-        background_ = nullptr;
+        return false;
     }
+    // 任务在收到第一个通知前只会阻塞在 ulTaskNotifyTake，这里先发布句柄再让
+    // Schedule 的 NotifyTaskAdded 唤醒它，因此不会出现在句柄可见前被使用的窗口
+    background_.store(h, std::memory_order_release);
+    return true;
 }
 
 // ============================================================
@@ -66,7 +82,8 @@ size_t MyBackground::Clear(const std::string& name)
 
 void MyBackground::PrintBackgroundInfo()
 {
-    if (!background_) return;
+    TaskHandle_t h = background_.load(std::memory_order_acquire);
+    if (!h) return;
 
     auto& bg = MyBackground::GetInstance();
     auto task_size = CONFIG_MAX_BACKGROUND_TASKS;
@@ -84,7 +101,7 @@ void MyBackground::PrintBackgroundInfo()
 
 
 
-    UBaseType_t watermark_words = uxTaskGetStackHighWaterMark(bg.background_);
+    UBaseType_t watermark_words = uxTaskGetStackHighWaterMark(h);
     uint32_t watermark_bytes = watermark_words * sizeof(StackType_t);
     uint32_t total = CONFIG_STACK_SIZE * 1024;      // Kconfig 是 KB，水位是字节
 
@@ -139,7 +156,8 @@ void MyBackground::NotifyTaskAdded()
     }
 
     // 立即唤醒，不再"攒批"。
-    if (background_ && !processing_.load(std::memory_order_relaxed)) xTaskNotifyGive(background_);
+    TaskHandle_t h = background_.load(std::memory_order_acquire);
+    if (h && !processing_.load(std::memory_order_relaxed)) xTaskNotifyGive(h);
 }
 
 // ============================================================
@@ -283,7 +301,8 @@ void MyBackground::BackgroundHandler()
         }
         processing_.store(false, std::memory_order_relaxed);
         if (task_list_.used_size()) {
-            xTaskNotifyGive(background_);
+            TaskHandle_t h = background_.load(std::memory_order_acquire);
+            if (h) xTaskNotifyGive(h);
         }
         #if CONFIG_BG_DEBUG
             stats_win_busy_us_ += static_cast<uint64_t>(esp_timer_get_time() - busy_start);            
@@ -293,6 +312,6 @@ void MyBackground::BackgroundHandler()
 
     // 正常流程永远不会到这里
     ESP_LOGE(TAG, "Background manager task run out of range!");
-    background_ = nullptr;
+    background_.store(nullptr, std::memory_order_release);
     vTaskDelete(nullptr);
 }
